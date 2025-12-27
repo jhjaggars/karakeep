@@ -107,6 +107,12 @@ const allEnv = z.object({
     .string()
     .default("")
     .transform((t) => t.split("%%").filter((a) => a)),
+  CRAWLER_YOUTUBE_TRANSCRIPT_ENABLED: stringBool("true"),
+  CRAWLER_YOUTUBE_TRANSCRIPT_LANGS: z
+    .string()
+    .default("en,en-US")
+    .transform((val) => val.split(",")),
+  CRAWLER_YOUTUBE_INCLUDE_DESCRIPTION: stringBool("true"),
   CRAWLER_SCREENSHOT_TIMEOUT_SEC: z.coerce.number().default(5),
   CRAWLER_IP_VALIDATION_DNS_RESOLVER_TIMEOUT_SEC: z.coerce.number().default(1),
   CRAWLER_DOMAIN_RATE_LIMIT_WINDOW_MS: z.coerce.number().min(1).optional(),
@@ -305,6 +311,9 @@ const serverConfigSchema = allEnv.transform((val, ctx) => {
       downloadVideoTimeout: val.CRAWLER_VIDEO_DOWNLOAD_TIMEOUT_SEC,
       enableAdblocker: val.CRAWLER_ENABLE_ADBLOCKER,
       ytDlpArguments: val.CRAWLER_YTDLP_ARGS,
+      youtubeTranscriptEnabled: val.CRAWLER_YOUTUBE_TRANSCRIPT_ENABLED,
+      youtubeTranscriptLangs: val.CRAWLER_YOUTUBE_TRANSCRIPT_LANGS,
+      youtubeIncludeDescription: val.CRAWLER_YOUTUBE_INCLUDE_DESCRIPTION,
       screenshotTimeoutSec: val.CRAWLER_SCREENSHOT_TIMEOUT_SEC,
       htmlContentSizeThreshold: val.HTML_CONTENT_SIZE_INLINE_THRESHOLD_BYTES,
       ipValidation: {

@@ -30,6 +30,7 @@ import metascraperYoutube from "metascraper-youtube";
 import { crawlerStatusCodeCounter, workerStatsCounter } from "metrics";
 import {
   fetchWithProxy,
+  getProxyAgent,
   getRandomProxy,
   matchesNoProxy,
   validateUrl,
@@ -1073,6 +1074,226 @@ async function storeHtmlContent(
   };
 }
 
+/**
+ * Detects if URL is a YouTube URL
+ */
+function isYouTubeUrl(url: string): boolean {
+  const patterns = [
+    /youtube\.com\/watch/,
+    /youtu\.be\//,
+    /youtube\.com\/embed\//,
+    /youtube\.com\/v\//,
+    /youtube\.com\/shorts\//,
+  ];
+  return patterns.some((pattern) => pattern.test(url));
+}
+
+/**
+ * Converts VTT timestamp (00:01:23.456) to simple format (01:23 or 1:23:45)
+ */
+function formatTimestamp(vttTimestamp: string): string {
+  const parts = vttTimestamp.split(":");
+  if (parts.length === 3) {
+    const hours = parseInt(parts[0]);
+    const minutes = parts[1];
+    const seconds = parts[2].split(".")[0];
+
+    if (hours > 0) {
+      return `${hours}:${minutes}:${seconds}`;
+    } else {
+      return `${minutes}:${seconds}`;
+    }
+  }
+  return vttTimestamp;
+}
+
+/**
+ * Converts VTT or SRT subtitle format to HTML
+ */
+function convertSubtitleToHtml(content: string, isVTT: boolean): string {
+  // Parse subtitle format
+  const lines = content.split("\n");
+  const entries: { timestamp: string; text: string }[] = [];
+
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i].trim();
+
+    // Skip WEBVTT header and metadata
+    if (
+      isVTT &&
+      (line === "WEBVTT" ||
+        line.startsWith("Kind:") ||
+        line.startsWith("Language:"))
+    ) {
+      i++;
+      continue;
+    }
+
+    // Skip SRT sequence numbers
+    if (!isVTT && /^\d+$/.test(line)) {
+      i++;
+      continue;
+    }
+
+    // Look for timestamp line
+    if (line.includes("-->")) {
+      const timestamp = line.split("-->")[0].trim();
+      const simpleTimestamp = formatTimestamp(timestamp);
+
+      // Next lines are the subtitle text until empty line
+      i++;
+      let text = "";
+      while (i < lines.length && lines[i].trim() !== "") {
+        text += lines[i].trim() + " ";
+        i++;
+      }
+
+      if (text.trim()) {
+        entries.push({ timestamp: simpleTimestamp, text: text.trim() });
+      }
+    }
+    i++;
+  }
+
+  // Build HTML
+  const paragraphs = entries
+    .map(
+      (entry) =>
+        `<p data-timestamp="${entry.timestamp}">[${entry.timestamp}] ${entry.text}</p>`,
+    )
+    .join("\n");
+
+  return `
+<div class="youtube-transcript">
+  <h2>Transcript</h2>
+  <div class="transcript-content">
+${paragraphs}
+  </div>
+</div>`;
+}
+
+/**
+ * Merges YouTube description and transcript into readable content
+ */
+function mergeYouTubeContent(
+  description: string | undefined,
+  readableContent: string | null,
+  transcript: string,
+): { content: string } {
+  let html = "";
+
+  if (serverConfig.crawler.youtubeIncludeDescription && description) {
+    html += `
+<div class="youtube-metadata">
+  <h2>Video Description</h2>
+  <div class="video-description">${description}</div>
+</div>
+`;
+  }
+
+  // Include any readable content extracted by Readability (unlikely for YouTube but handle it)
+  if (readableContent) {
+    html += readableContent;
+  }
+
+  html += transcript;
+
+  return { content: html };
+}
+
+/**
+ * Extracts transcript using yt-dlp
+ */
+async function extractYouTubeTranscript(
+  url: string,
+  userId: string,
+  jobId: string,
+  abortSignal: AbortSignal,
+): Promise<string | null> {
+  if (!serverConfig.crawler.youtubeTranscriptEnabled) {
+    return null;
+  }
+
+  const tempDir = path.join(os.tmpdir(), "yt-transcripts");
+  await fs.mkdir(tempDir, { recursive: true });
+
+  const tempId = newAssetId();
+  const tempPath = path.join(tempDir, tempId);
+
+  try {
+    logger.info(
+      `[Crawler][${jobId}] Extracting YouTube transcript from "${url}"`,
+    );
+
+    const ytDlpArgs = [
+      url,
+      "--write-sub", // Download manual subtitles (preferred)
+      "--write-auto-sub", // Fallback to auto-generated
+      "--sub-lang",
+      serverConfig.crawler.youtubeTranscriptLangs.join(","),
+      "--skip-download",
+      "--output",
+      tempPath,
+    ];
+
+    // Add custom args from config
+    ytDlpArgs.push(...serverConfig.crawler.ytDlpArguments);
+
+    const proxy = getProxyAgent(url);
+    if (proxy) {
+      ytDlpArgs.push("--proxy", proxy.proxy.toString());
+    }
+
+    await execa("yt-dlp", ytDlpArgs, {
+      cancelSignal: abortSignal,
+      env: {
+        https_proxy: serverConfig.proxy.httpsProxy
+          ? getRandomProxy(serverConfig.proxy.httpsProxy)
+          : undefined,
+        http_proxy: serverConfig.proxy.httpProxy
+          ? getRandomProxy(serverConfig.proxy.httpProxy)
+          : undefined,
+        no_proxy: serverConfig.proxy.noProxy?.join(","),
+      },
+    });
+
+    // Find subtitle file (yt-dlp adds language code and extension)
+    const files = await fs.readdir(tempDir);
+    const subtitleFile = files.find(
+      (f) => f.startsWith(tempId) && (f.endsWith(".vtt") || f.endsWith(".srt")),
+    );
+
+    if (!subtitleFile) {
+      logger.info(`[Crawler][${jobId}] No transcript available for "${url}"`);
+      return null;
+    }
+
+    const subtitlePath = path.join(tempDir, subtitleFile);
+    const subtitleContent = await fs.readFile(subtitlePath, "utf-8");
+
+    // Convert VTT/SRT to HTML
+    const html = convertSubtitleToHtml(
+      subtitleContent,
+      subtitleFile.endsWith(".vtt"),
+    );
+
+    logger.info(
+      `[Crawler][${jobId}] Successfully extracted transcript for "${url}"`,
+    );
+
+    // Cleanup
+    await fs.unlink(subtitlePath);
+
+    return html;
+  } catch (error) {
+    logger.warn(
+      `[Crawler][${jobId}] Failed to extract transcript from "${url}": ${error}`,
+    );
+    return null;
+  }
+}
+
 async function crawlAndParseUrl(
   url: string,
   userId: string,
@@ -1139,6 +1360,23 @@ async function crawlAndParseUrl(
     ]);
   }
   abortSignal.throwIfAborted();
+
+  // Extract YouTube transcript if applicable
+  if (isYouTubeUrl(browserUrl)) {
+    const transcript = await Promise.race([
+      extractYouTubeTranscript(browserUrl, userId, jobId, abortSignal),
+      abortPromise(abortSignal),
+    ]);
+    abortSignal.throwIfAborted();
+
+    if (transcript) {
+      readableContent = mergeYouTubeContent(
+        meta.description,
+        readableContent?.content ?? null,
+        transcript,
+      );
+    }
+  }
 
   const screenshotAssetInfo = await Promise.race([
     storeScreenshot(screenshot, userId, jobId),
